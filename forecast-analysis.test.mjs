@@ -14,6 +14,17 @@ test('future facts and unsupported model figures cannot enter the pre-release an
  assert.throws(()=>forecastAnalysisPlan({...data,bundle:{...data.bundle,context:{asof:data.asof,history_dates:['2026-11-16']}}}),/future/i);
  await assert.rejects(generateForecastAnalysis({AI:{run:async()=>({response:{summary:'Рост 99%.',observations:[],conclusion:'Прогноз.'}})}},forecastAnalysisPlan(data)),/numeric/i);
 });
+test('pre-release retries malformed JSON once with explicit formatting feedback',async()=>{
+ const requests=[];
+ const env={AI:{run:async(_,options)=>{
+  requests.push(options);
+  return {response:requests.length===1?'не JSON':{summary:'Прогноз прироста цен — {{point}}.',observations:[],conclusion:'Факт пока неизвестен.'}};
+ }}};
+ const result=await generateForecastAnalysis(env,forecastAnalysisPlan(data));
+ assert.equal(requests.length,2);
+ assert.match(requests[1].messages.at(-1).content,/JSON/);
+ assert.match(result.text,/\+0,15%/);
+});
 test('known forecast metadata is safe but invented historical coverage and probability claims are dropped',async()=>{
  const {renderForecastAnalysis}=await import('./forecast-analysis.mjs');
  const richer={...data,bundle:{...data.bundle,facts:[...data.bundle.facts,{id:'trend',label:'Вклад',value:'+0,13 п.п.',origin:'forecast'},{id:'coverage',label:'Уровень интервала',value:'80%',origin:'forecast'}]}};

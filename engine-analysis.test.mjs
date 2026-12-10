@@ -22,8 +22,32 @@ test('failed generation never silently falls back to the old PDF-only method',as
 });
 test('provider and validation failures preserve a safe diagnostic without discarding the response',async()=>{
  const m=await import('./engine-analysis.mjs');
- const env={AI:{run:async()=>({response:{summary:'Рост 99%.',observations:[],conclusion:'Наблюдаем.'}})}};
- await assert.rejects(m.generateEngineAnalysis(env,{...plan,engine:bundle}),e=>e.review?.validation==='Unsupported numeric narrative');
+ let calls=0;
+ const env={AI:{run:async()=>{calls++;return {response:{summary:'Рост 99%.',observations:[],conclusion:'Наблюдаем.'}};}}};
+ await assert.rejects(m.generateEngineAnalysis(env,{...plan,engine:bundle}),e=>e.review?.validation==='Unsupported numeric narrative'&&e.review.attempts===2);
+ assert.equal(calls,2);
+});
+test('a rejected release comment is regenerated with the validation reason and revalidated',async()=>{
+ const {generateEngineAnalysis}=await import('./engine-analysis.mjs');
+ const requests=[];
+ const env={AI:{run:async(_,options)=>{
+  requests.push(options);
+  return {response:{summary:requests.length===1?'За неделю 3‑9 ноября цены выросли на {{week}}.':'Цены выросли на {{week}}.',observations:[],conclusion:'Следим за динамикой.'},usage:{prompt_tokens:2,completion_tokens:3}};
+ }}};
+ const result=await generateEngineAnalysis(env,{...plan,engine:bundle});
+ assert.equal(requests.length,2);
+ assert.match(requests[1].messages.at(-1).content,/Unsupported numeric narrative/);
+ assert.doesNotMatch(requests[1].messages.at(-1).content,/3‑9 ноября/);
+ assert.match(result.text,/0,12%/);
+ assert.equal(result.usage.promptTokens,4);
+ assert.equal(result.usage.completionTokens,6);
+});
+test('provider failures keep their original diagnostics and do not trigger immediate regeneration',async()=>{
+ const {generateEngineAnalysis}=await import('./engine-analysis.mjs');
+ let calls=0;
+ await assert.rejects(generateEngineAnalysis({AI:{run:async()=>{calls++;throw Error('3040 quota');}}},{...plan,engine:bundle}),
+  error=>error.retryable&&error.review?.stage==='provider');
+ assert.equal(calls,1);
 });
 test('the exact selected reporting date is metadata, while a different date is rejected',async()=>{
  const m=await import('./engine-analysis.mjs');

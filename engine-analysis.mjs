@@ -54,22 +54,50 @@ export function computedEngineSummary(plan,bundle=plan.engine){
   const selected=priority.map(id=>bundle.facts.find(f=>f.id===id)).filter(Boolean).slice(0,7);
   return [`Недельная инфляция · ${plan.start} — ${plan.end}`,'Расчётная сводка. Нейросетевой комментарий недоступен; показатели и отчёты рассчитаны кодом.',...selected.map(f=>'• '+f.label+': '+f.value),...bundle.warnings].join('\n\n');
 }
+export async function generateCheckedNarrative(env,model,options,render){
+  let feedback,promptTokens=0,completionTokens=0,measured=true;
+  for(let attempt=1;attempt<=2;attempt++){
+    let data;
+    try{
+      const messages=feedback?[...options.messages,{role:'user',content:feedback}]:options.messages;
+      data=await env.AI.run(model,{...options,messages});
+    }catch(error){
+      if(/3036|3040|5035|5028/.test(error.message||''))error.retryable=true;
+      error.review={model,stage:'provider',attempts:attempt,diagnostic:String(error.message||'Provider error').slice(0,1200)};
+      throw error;
+    }
+    const p=data?.usage?.prompt_tokens,c=data?.usage?.completion_tokens;
+    if(Number.isSafeInteger(p)&&Number.isSafeInteger(c)){promptTokens+=p;completionTokens+=c;}
+    else measured=false;
+    const choice=data?.choices?.[0],content=choice?.message?.content??data?.response;
+    if(choice&&choice.finish_reason!=='stop')throw Object.assign(Error('Incomplete engine analysis'),{
+      review:{model,stage:'completion',attempts:attempt,finishReason:choice.finish_reason}});
+    let raw;
+    try{
+      try{raw=typeof content==='string'?JSON.parse(content.replace(/^```json\s*|\s*```$/g,'')):content;}
+      catch{throw Error('Invalid JSON response');}
+      const text=render(raw);
+      return {model,text,...(measured?{usage:{promptTokens,completionTokens}}:{})};
+    }catch(error){
+      if(attempt===2){
+        error.review={model,stage:'validation',attempts:attempt,validation:error.message,...(raw?{output:raw}:{responseType:typeof content})};
+        throw error;
+      }
+      feedback=`Предыдущий ответ отклонён проверкой: ${error.message}. Составь новый полный JSON по исходным данным. Убери даты и числа, записанные напрямую. Для каждого показателя используй только разрешённый {{id}} из facts и сохраняй его смысл. Если утверждение нельзя подтвердить, опусти его.`;
+    }
+  }
+}
+
 export async function generateEngineAnalysis(env,plan){
   const bundle=validateEngineBundle(plan),model=env.WORKERS_AI_MODEL||'@cf/openai/gpt-oss-120b';
   if(model!=='@cf/openai/gpt-oss-120b'||!env.AI?.run)throw Object.assign(Error('Engine analysis provider unavailable'),{retryable:true});
-  let data;try{data=await env.AI.run(model,{messages:[
+  const result=await generateCheckedNarrative(env,model,{messages:[
     {role:'system',content:'Пиши ТОЛЬКО НА РУССКОМ ЯЗЫКЕ. Ты аналитик инфляции для российского рабочего чата. Код уже выполнил все вычисления. Верни JSON {summary:string,observations:string[],conclusion:string}; все значения строк — на русском. Кратко: summary до 250 символов, до трёх observations по 200 символов, conclusion до 200 символов. Любые числа разрешены ТОЛЬКО как {{id}} из facts. Не пиши дату: она уже будет в заголовке. Горизонты пиши словами: четыре недели, тринадцать недель. Показатель ytd означает только рост с начала года, yoy — оценку год к году, mtd — с начала месяца. Не называй ytd годовой инфляцией. Не добавляй знак перед плейсхолдером: значения уже подписаны. Нельзя самостоятельно считать, менять период или приписывать модельные оценки Росстату. Сравни динамику с сезонной нормой, если норма дана в facts, отметь устойчивость и ограничения. Не придумывай причины, исторические сравнения или прогноз ставки. Оценку и прогноз называй оценкой и прогнозом. При mode не release обсуждай весь диапазон, не последнюю неделю.'},
     {role:'user',content:JSON.stringify(bundle)}],temperature:0.1,max_tokens:4096,store:false,
-    response_format:{type:'json_schema',json_schema:{type:'object',properties:{summary:{type:'string'},observations:{type:'array',items:{type:'string'},maxItems:3},conclusion:{type:'string'}},required:['summary','observations','conclusion'],additionalProperties:false}}});}
-  catch(error){
-    if(/3036|3040|5035|5028/.test(error.message||''))error.retryable=true;
-    error.review={model,stage:'provider',diagnostic:String(error.message||'Provider error').slice(0,1200)};throw error;
+    response_format:{type:'json_schema',json_schema:{type:'object',properties:{summary:{type:'string'},observations:{type:'array',items:{type:'string'},maxItems:3},conclusion:{type:'string'}},required:['summary','observations','conclusion'],additionalProperties:false}}},raw=>renderEngineAnalysis(plan,bundle,raw));
+  if(result.usage){
+    const {promptTokens,completionTokens}=result.usage;
+    result.usage.estimatedNeurons=Math.round((promptTokens*31818+completionTokens*68182)/1000)/1000;
   }
-  const content=data.choices?.[0]?.message?.content??data.response;
-  if(data.choices?.[0]&&data.choices[0].finish_reason!=='stop')throw Object.assign(Error('Incomplete engine analysis'),{review:{model,stage:'completion',finishReason:data.choices[0].finish_reason}});
-  let raw,text;
-  try{raw=typeof content==='string'?JSON.parse(content.replace(/^```json\s*|\s*```$/g,'')):content;text=renderEngineAnalysis(plan,bundle,raw);}
-  catch(error){error.review={model,stage:'validation',validation:error.message,...(raw?{output:raw}:{responseType:typeof content})};throw error;}
-  const p=data.usage?.prompt_tokens,c=data.usage?.completion_tokens;
-  return {model,text,...(Number.isSafeInteger(p)&&Number.isSafeInteger(c)?{usage:{promptTokens:p,completionTokens:c,estimatedNeurons:Math.round((p*31818+c*68182)/1000)/1000}}:{})};
+  return result;
 }
