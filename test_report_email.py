@@ -6,6 +6,10 @@ from unittest.mock import Mock, patch
 
 from report_email import message, send_report
 
+PNG = bytes.fromhex(
+    '89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c02'
+    '0000000b4944415478da6364f80f00010501012718e3660000000049454e44ae426082'
+)
 SHORT = b'<!doctype html><html><body>short</body></html>'
 
 
@@ -15,7 +19,7 @@ class ReportEmailTests(unittest.TestCase):
             files = {}
             for kind,filename in [('png','summary.png'),('short_email','short.html'),('short','static.html'),('full','full.html')]:
                 path = Path(folder) / filename
-                path.write_bytes(SHORT if kind=='short_email' else kind.encode())
+                path.write_bytes(PNG if kind == 'png' else SHORT)
                 files[kind] = path
             mail = message('sender@example.com', ['one@example.com', 'two@example.com'], 'forecast',
                            {'start':'2026-11-10','end':'2026-11-16','asof':'2026-11-09','point':0.147,'lo80':0.043,'hi80':0.232}, files)
@@ -26,7 +30,15 @@ class ReportEmailTests(unittest.TestCase):
             self.assertIsNone(mail['Cc'])
             self.assertEqual([address.addr_spec for address in mail['To'].addresses], ['one@example.com', 'two@example.com'])
             self.assertEqual([(p.get_filename(),p.get_content_type(),p.get_payload(decode=True)) for p in mail.iter_attachments()],
-                             [('short.html','text/html',SHORT)])
+                             [('summary.png','image/png',PNG)])
+
+    def test_rejects_non_png_attachment(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'summary.png'
+            path.write_bytes(SHORT)
+            with self.assertRaisesRegex(ValueError, 'Invalid PNG attachment'):
+                message('sender@example.com', ['one@example.com'], 'actual',
+                        {'start':'2026-11-10','end':'2026-11-16'}, {'png':path})
 
     def test_manual_and_dry_runs_do_not_load_files_or_send(self):
         broker=Mock();files=Mock(side_effect=AssertionError('Attempt to render test email'))
@@ -42,7 +54,8 @@ class ReportEmailTests(unittest.TestCase):
         env={'REPORT_EMAIL_SMTP':settings,'REPORT_EMAIL_RECIPIENTS':json.dumps(recipients)}
         with tempfile.TemporaryDirectory() as folder,patch.dict('os.environ',env),patch('report_email.smtplib.SMTP_SSL') as connection:
             paths={kind:Path(folder)/filename for kind,filename in [('png','summary.png'),('short','short.html'),('full','full.html')]}
-            for path in paths.values():path.write_bytes(SHORT)
+            for kind, path in paths.items():
+                path.write_bytes(PNG if kind == 'png' else SHORT)
             smtp=connection.return_value.__enter__.return_value
             def accept(mail,**kwargs):
                 self.assertEqual([call.args[0] for call in broker.call.call_args_list],['email-status','email-reserve'])
@@ -50,7 +63,7 @@ class ReportEmailTests(unittest.TestCase):
                 self.assertEqual(mail['Subject'],'Недельная инфляция • фактический выпуск за 27 октября — 2 ноября 2026')
                 self.assertIn('Росстата',mail.get_body().get_content())
                 self.assertEqual([address.addr_spec for address in mail['To'].addresses],recipients)
-                self.assertEqual([part.get_filename() for part in mail.iter_attachments()],['short.html'])
+                self.assertEqual([part.get_filename() for part in mail.iter_attachments()],['summary.png'])
                 self.assertNotIn('legacy@example.com',str(mail))
                 return {}
             smtp.send_message.side_effect=accept
@@ -69,11 +82,11 @@ class ReportEmailTests(unittest.TestCase):
         broker.call.assert_not_called()
         connection.assert_not_called()
 
-    def test_missing_short_html_never_sends_other_attachments(self):
+    def test_missing_png_never_sends_html(self):
         broker=Mock();broker.call.return_value={'status':'ready'}
         env={'REPORT_EMAIL_SMTP':json.dumps({'sender':'sender@example.com'}),
              'REPORT_EMAIL_RECIPIENTS':json.dumps(['recipient@example.com'])}
         with patch.dict('os.environ',env),patch('report_email.gmail_connection') as connection:
-            send_report(broker,{},'actual',{},lambda:{'full':Path('full.html'),'png':Path('summary.png')},eligible=True)
+            send_report(broker,{},'actual',{},lambda:{'full':Path('full.html'),'short_email':Path('short.html')},eligible=True)
         connection.assert_not_called()
         self.assertEqual([call.args[0] for call in broker.call.call_args_list],['email-status'])

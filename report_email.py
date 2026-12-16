@@ -1,4 +1,4 @@
-"""Send the short weekly HTML through a privately configured SMTP account."""
+"""Send the weekly PNG summary card through a privately configured SMTP account."""
 import json
 import os
 import smtplib
@@ -84,12 +84,13 @@ def message(sender, recipients, mode, data, files):
     mail['Date'] = formatdate(localtime=False)
     mail['Message-ID'] = make_msgid(domain=sender.rsplit('@', 1)[-1])
     mail['Subject'] = subject
-    mail.set_content('Коллеги, добрый день!\n\n' + body + '\n\nВо вложении краткий отчёт в HTML. Скачайте его и откройте в браузере.\n\nАвтоматическая рассылка по недельной инфляции.')
-    path = files['short_email'] if 'short_email' in files else files['short']
+    mail.set_content('Коллеги, добрый день!\n\n' + body + '\n\nВо вложении одностраничная PNG-карточка.\n\nАвтоматическая рассылка по недельной инфляции.')
+    path = files['png']
     content = path.read_bytes()
-    if path.suffix.lower() != '.html' or not content.lstrip().lower().startswith((b'<!doctype html',b'<html')):
-        raise ValueError('Invalid short HTML attachment')
-    mail.add_attachment(content, maintype='text', subtype='html', filename=path.name)
+    if (path.suffix.lower() != '.png' or len(content) < 33
+            or not content.startswith(b'\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR')):
+        raise ValueError('Invalid PNG attachment')
+    mail.add_attachment(content, maintype='image', subtype='png', filename=path.name)
     return mail
 
 
@@ -107,8 +108,8 @@ def send_report(broker, identity, mode, data, files, *, eligible):
         if claim['status'] != 'ready':
             return
         artifacts = files()
-        if not {'short_email','short'}.intersection(artifacts):
-            print('Report email skipped: short HTML unavailable',flush=True)
+        if 'png' not in artifacts:
+            print('Report email skipped: PNG unavailable',flush=True)
             return
         mail = message(config['sender'], recipients, mode, data, artifacts)
         with authenticated_gmail(config) as smtp:

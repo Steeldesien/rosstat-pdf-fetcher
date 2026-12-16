@@ -15,8 +15,8 @@ export function reportDestinations(kind, primary, groups) {
     return distinct.size === 1 ? [...distinct.values()] : [];
   }
   const testing = unique([...groups,primary],isTestingBots);
-  if (kind === 'full' || kind === 'png') return testing;
-  if (kind !== 'short') return [];
+  if (kind === 'short' || kind === 'full') return testing;
+  if (kind !== 'png' && kind !== 'summary') return [];
   const treasury = unique(groups,d => d.mode==='full' && d.title?.trim().toLowerCase()==='казначейство убрир');
   return [...treasury,...testing];
 }

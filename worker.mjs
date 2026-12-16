@@ -103,7 +103,7 @@ export class CoordinatorObject extends DurableObject {
   async mirror(id,eligible,part,primary,deliver){
     try{
       const allowed=eligible&&part==='summary'?new Set(
-        reportDestinations('short',null,await this.weeklyReportGroups()).map(d=>String(d.chatId))
+        reportDestinations('summary',null,await this.weeklyReportGroups()).map(d=>String(d.chatId))
       ):null;
       await this.scheduledDelivery.send(id,eligible,part,async target=>{
         if(String(target.chatId)===String(primary.chatId)&&target.threadId===primary.threadId)return;
