@@ -12,10 +12,18 @@ class EngineClientTests(unittest.TestCase):
             events.append(path)
             raise RuntimeError('Telegram unavailable')
         broker.call.side_effect=call
-        with patch.object(e,'load_engine',return_value=(engine,'repo','env')),patch.object(e,'_persist',side_effect=lambda *args:events.append('persist') or True):
+        with patch.object(e,'load_engine',return_value=(engine,'repo','env')),patch.object(e,'_persist',side_effect=lambda *args:events.append('persist') or True),patch.object(e,'build_verified_reports',return_value={}):
             with self.assertRaisesRegex(RuntimeError,'Telegram unavailable'):
-                e.analyze(broker,{'id':'job'},{'kind':'inflation','mode':'release'})
-        self.assertEqual(events,['persist','card'])
+                e.analyze(broker,{'id':'job'},{'kind':'inflation','mode':'release','start':'2026-12-01','end':'2026-12-07'})
+        self.assertEqual(events,['persist','report'])
+    def test_invalid_fresh_artifact_set_never_reaches_email_or_telegram(self):
+        broker=Mock();broker.run_id='run';engine=Mock();engine.prepare.return_value=({}, {})
+        broker.call.side_effect=[{'enabled':True,'status':'missing'},{'card':{'key':'a'*64,'text':'report'}}]
+        with patch.object(e,'load_engine',return_value=(engine,'repo',None)),patch.object(e,'build_verified_reports',side_effect=ValueError('Incomplete HTML')),patch.object(e,'send_report') as send:
+            with self.assertRaisesRegex(ValueError,'Incomplete HTML'):
+                e.analyze(broker,{'id':'job','mode':'scheduled'},{'kind':'inflation','mode':'release','start':'2026-12-01','end':'2026-12-07'})
+        send.assert_not_called()
+        self.assertEqual([call.args[0] for call in broker.call.call_args_list],['engine-status','analyze'])
     def test_pinned_old_issue_is_not_replaced_by_newer_private_archive_entries(self):
         import runner,analysis
         from unittest.mock import patch
@@ -38,7 +46,8 @@ class EngineClientTests(unittest.TestCase):
         with patch.object(e,'load_engine',side_effect=AssertionError('Unexpected calculation')):
             result=e.analyze(broker,job,{'kind':'inflation','mode':'release'})
         self.assertEqual(result['status'],'completed')
-        self.assertEqual([c.args[0] for c in broker.call.call_args_list],['engine-status','analyze','card','report','report'])
+        self.assertEqual([c.args[0] for c in broker.call.call_args_list],['engine-status','analyze','report','report','report'])
+        self.assertEqual([c.kwargs['json']['kind'] for c in broker.call.call_args_list[-3:]],['short','full','png'])
     def test_a_disabled_engine_preserves_existing_analysis_route(self):
         broker=Mock();broker.run_id='run';broker.call.return_value={'enabled':False}
         self.assertIsNone(e.analyze(broker,{'id':'job'},{}))

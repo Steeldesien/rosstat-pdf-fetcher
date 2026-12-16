@@ -1,15 +1,14 @@
-"""Send the same three weekly artifacts through a privately configured SMTP account."""
-import base64
+"""Send the short weekly HTML through a privately configured SMTP account."""
 import json
 import os
 import smtplib
 import ssl
+from contextlib import contextmanager
 from datetime import date
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
 MONTHS = ('января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря')
-KINDS = {'png': ('image', 'png'), 'short': ('text', 'html'), 'full': ('text', 'html')}
 
 
 def gmail_connection():
@@ -31,6 +30,26 @@ def gmail_connection():
         return smtp
 
 
+@contextmanager
+def authenticated_gmail(config):
+    """Reconnect only while establishing the session, before reserving a send."""
+    for attempt in (1,2):
+        smtp=None
+        try:
+            smtp=gmail_connection()
+            smtp.login(config['sender'],config['app_password'])
+        except (OSError,smtplib.SMTPServerDisconnected,smtplib.SMTPResponseException) as error:
+            if smtp is not None:smtp.close()
+            if (attempt==2 or isinstance(error,ssl.SSLCertVerificationError)
+                    or isinstance(error,smtplib.SMTPResponseException) and not 400<=error.smtp_code<500):
+                raise
+            print('Gmail connection interrupted before delivery; reconnecting once',flush=True)
+        else:
+            with smtp as connected:
+                yield connected
+            return
+
+
 def period(start, end):
     first, last = date.fromisoformat(start), date.fromisoformat(end)
     if first > last:
@@ -42,20 +61,7 @@ def period(start, end):
     return f'{first:%d.%m.%Y} — {last:%d.%m.%Y}'
 
 
-def forecast_model_note(job_id, mode):
-    target = os.environ.get('REPORT_EMAIL_MODEL_NOTE_JOB')
-    if mode != 'forecast' or not target or job_id != target:
-        return None
-    parts = [os.environ.get(f'REPORT_EMAIL_MODEL_NOTE_{index}', '') for index in range(1, 4)]
-    if not all(parts):
-        raise ValueError('Forecast model PDF configuration is incomplete')
-    pdf = base64.b64decode(''.join(parts), validate=True)
-    if not pdf.startswith(b'%PDF-'):
-        raise ValueError('Invalid forecast model PDF')
-    return pdf
-
-
-def message(sender, recipients, mode, data, files, *, model_note=None):
+def message(sender, recipients, mode, data, files):
     if not recipients:
         raise ValueError('No report email recipients configured')
     span = period(data['start'], data['end'])
@@ -78,19 +84,12 @@ def message(sender, recipients, mode, data, files, *, model_note=None):
     mail['Date'] = formatdate(localtime=False)
     mail['Message-ID'] = make_msgid(domain=sender.rsplit('@', 1)[-1])
     mail['Subject'] = subject
-    attachments = 'Во вложениях — PNG-карточка, краткий и полный отчёты в HTML.'
-    if 'short_email' in files and 'full_email' in files:
-        attachments += ' Для интерактивных графиков скачайте HTML и откройте его в браузере.'
-    if model_note is not None:
-        attachments += ' Также прилагаем описание модели прогноза в PDF.'
-    mail.set_content('Коллеги, добрый день!\n\n' + body + '\n\n' + attachments + '\n\nАвтоматическая рассылка по недельной инфляции.')
-    for kind, (main, sub) in KINDS.items():
-        path = files.get(f'{kind}_email', files[kind]) if sub == 'html' else files[kind]
-        if path.suffix.lower() != '.' + sub:
-            raise ValueError('Unexpected report attachment type')
-        mail.add_attachment(path.read_bytes(), maintype=main, subtype=sub, filename=path.name)
-    if model_note is not None:
-        mail.add_attachment(model_note, maintype='application', subtype='pdf', filename='Модель прогноза недельной инфляции.pdf')
+    mail.set_content('Коллеги, добрый день!\n\n' + body + '\n\nВо вложении краткий отчёт в HTML. Скачайте его и откройте в браузере.\n\nАвтоматическая рассылка по недельной инфляции.')
+    path = files['short_email'] if 'short_email' in files else files['short']
+    content = path.read_bytes()
+    if path.suffix.lower() != '.html' or not content.lstrip().lower().startswith((b'<!doctype html',b'<html')):
+        raise ValueError('Invalid short HTML attachment')
+    mail.add_attachment(content, maintype='text', subtype='html', filename=path.name)
     return mail
 
 
@@ -107,10 +106,12 @@ def send_report(broker, identity, mode, data, files, *, eligible):
         claim = broker.call('email-status', json=ticket)
         if claim['status'] != 'ready':
             return
-        note = forecast_model_note(identity.get('job_id'), mode)
-        mail = message(config['sender'], recipients, mode, data, files(), model_note=note)
-        with gmail_connection() as smtp:
-            smtp.login(config['sender'], config['app_password'])
+        artifacts = files()
+        if not {'short_email','short'}.intersection(artifacts):
+            print('Report email skipped: short HTML unavailable',flush=True)
+            return
+        mail = message(config['sender'], recipients, mode, data, artifacts)
+        with authenticated_gmail(config) as smtp:
             if broker.call('email-reserve', json=ticket)['status'] != 'reserved':
                 return
             try:

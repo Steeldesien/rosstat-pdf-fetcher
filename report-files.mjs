@@ -12,9 +12,10 @@ export function validateReportFile(file,kind){
 }
 export class ReportFiles{
   constructor(store,send){this.store=store;this.send=send;}
-  async deliver(job,key,kind,file=null){
+  async deliver(job,key,kind,file=null,destination=null){
     if(!/^[a-f0-9]{64}$/.test(key)||!['short','full','png'].includes(kind))throw Error('Invalid report file identity');
-    const receiptKey=`report-file-delivery:${job}:${kind}:${key}`,cacheKey=`report-file:${key}:${kind}`;
+    const target=destination?`:${destination.chatId}:${destination.threadId||0}`:'';
+    const receiptKey=`report-file-delivery:${job}:${kind}:${key}${target}`,cacheKey=`report-file:${key}:${kind}`;
     const previous=await this.store.get(receiptKey);
     if(previous)return receiptResult(previous);
     const cached=await this.store.get(cacheKey);

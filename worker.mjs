@@ -6,10 +6,12 @@ import {generateWorkersAnalysis} from './workers-ai.mjs';
 import {normalizeGrowthNarrative} from './workers-weekly.mjs';
 import {reportProgress} from './status-messages.mjs';
 import {generateEngineAnalysis,computedEngineSummary,engineArtifactKey,renderEngineAnalysis,validateEngineBundle} from './engine-analysis.mjs';
-import {ReportFiles,usesMultipart,receiptResult} from './report-files.mjs';
+import {usesMultipart,receiptResult} from './report-files.mjs';
 import {ForecastJobs} from './forecast-jobs.mjs';
 import {forecastAnalysisPlan,generateForecastAnalysis,renderForecastAnalysis} from './forecast-analysis.mjs';
 import {publishSource,publishNarrative} from './report-delivery.mjs';
+import {reportAlert} from './report-alert.mjs';
+import {deliverWeeklyReport,reportDestinations} from './report-routing.mjs';
 import {ScheduledDelivery,scheduledRelease} from './scheduled-delivery.mjs';
 import {generateAnalysis,validatePlan,renderAnalysis,compactAnalysis,probeGemini} from './gemini.mjs';
 
@@ -78,7 +80,7 @@ export class CoordinatorObject extends DurableObject {
       }),
       send:async(bytes,item,mode,job)=>{
         const destination=await ctx.storage.get('destination')||{chatId:env.TELEGRAM_CHAT_ID};
-        const result=await publishSource({artifactsOnly:env.REPORT_ARTIFACTS_ONLY==='true',transport:(method,options)=>telegram(env,method,options),destination,bytes,item,mode});
+        const result=await publishSource({artifactsOnly:job.kind==='inflation'||env.REPORT_ARTIFACTS_ONLY==='true',transport:(method,options)=>telegram(env,method,options),destination,bytes,item,mode});
         await this.mirror(job.id,scheduledRelease(job),'summary',destination,d=>sendText(env,d,deliveryCaption(item,mode)));
         return result;
       }
@@ -93,27 +95,21 @@ export class CoordinatorObject extends DurableObject {
         await this.mirror(job.id,!job.dry,'summary',d,target=>sendText(env,target,text));
         return result;
       },
-      sendFile:async(payload,job,kind)=>{
-        const d=await this.coordinator.destination()||{chatId:env.TELEGRAM_CHAT_ID};
-        const result=await sendReportDocument(env,d,payload);
-        await this.mirrorDocument(job.id,!job.dry,kind,d,result,payload);
-        if(!job.dry&&kind==='full'){
-          try{await this.scheduledDelivery.sendModelNote(job.id,(target,file)=>sendReportDocument(env,target,file,12000),
-            (id,part,chat)=>this.notifyScheduledFailure(id,part,chat));}
-          catch{console.log('Could not record one-time model note delivery');}
-        }
-        return result;
-      }
+      deliverFile:(job,kind,file)=>this.deliverWeeklyFile(job.id,job.result.key,kind,file),
     });
     const forecastStore={get:key=>ctx.storage.get('forecast-analysis-v1:'+key),put:(key,value)=>ctx.storage.put('forecast-analysis-v1:'+key,value)};
     this.forecastAnalyses=new AnalysisCache(forecastStore,plan=>generateForecastAnalysis(env,plan));
   }
   async mirror(id,eligible,part,primary,deliver){
     try{
+      const allowed=eligible&&part==='summary'?new Set(
+        reportDestinations('short',null,await this.weeklyReportGroups()).map(d=>String(d.chatId))
+      ):null;
       await this.scheduledDelivery.send(id,eligible,part,async target=>{
         if(String(target.chatId)===String(primary.chatId)&&target.threadId===primary.threadId)return;
         return deliver(target);
-      },(jobId,part,chat)=>this.notifyScheduledFailure(jobId,part,chat));
+      },(jobId,part,chat)=>this.notifyScheduledFailure(jobId,part,chat),
+      allowed?target=>allowed.has(String(target.chatId)):undefined);
     }catch{console.log('Additional scheduled delivery could not be recorded');}
   }
   notifyScheduledFailure(id,part,chat){
@@ -125,6 +121,26 @@ export class CoordinatorObject extends DurableObject {
   async mirrorDocument(id,eligible,part,primary,result,payload){
     const fileId=result.document?.file_id;
     return this.mirror(id,eligible,part,primary,d=>sendReportDocument(this.env,d,fileId?{fileId}:payload,12000));
+  }
+  async weeklyReportGroups(){
+    const registered=(await this.scheduledDelivery.destinations()).map(d=>({...d,mode:d.mode??'full'}));
+    const primary=await this.coordinator.destination();
+    const groups=/^-\d+$/.test(primary?.chatId)?[...registered,primary]:registered;
+    return Promise.all(groups.map(async destination=>{
+      if(destination.title)return destination;
+      try{
+        const chat=await telegram(this.env,'getChat',{headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({chat_id:destination.chatId})},10000);
+        if(['group','supergroup'].includes(chat.type))return {...destination,title:chat.title};
+      }catch{console.log('Could not identify a weekly report group');}
+      return destination;
+    }));
+  }
+  async deliverWeeklyFile(id,key,kind,file){
+    const destinations=reportDestinations(kind,null,await this.weeklyReportGroups());
+    if(!destinations.length)console.log('No verified weekly report destination for',kind);
+    return deliverWeeklyReport(this.storage,id,key,kind,file,destinations,
+      (destination,payload)=>sendReportDocument(this.env,destination,payload));
   }
   async invoke(method,args=[]) {
     if(method==='configureScheduledModes')return this.coordinator.serial(()=>this.scheduledDelivery.configureModes(...args));
@@ -169,20 +185,26 @@ export class CoordinatorObject extends DurableObject {
     }
     if(method==='reportFile'){
       const [id,owner,key,kind,file]=args;
-      const selection=await this.coordinator.cardAccess(id,owner,key);
+      await this.coordinator.cardAccess(id,owner,key);
       return this.coordinator.serial(async()=>{
-        const files=new ReportFiles(this.storage,async payload=>{
-          const destination=await this.coordinator.destination()||{chatId:this.env.TELEGRAM_CHAT_ID};
-          const result=await sendReportDocument(this.env,destination,payload);
-          await this.mirrorDocument(id,scheduledRelease(selection.mirrorJob),kind,destination,result,payload);
-          return result;
-        });
-        try{return await files.deliver(id,key,kind,file);}
+        try{return await this.deliverWeeklyFile(id,key,kind,file);}
         catch(error){
           await this.storage.put('report-diagnostic:'+id,{kind,error:error.message,at:Date.now(),metadata:file?{nameLength:file.name?.length,byteLength:file.bytes?.length,isUint8:file.bytes instanceof Uint8Array,prefix:new TextDecoder().decode(file.bytes?.slice(0,100))}:null});
           throw error;
         }
       });
+    }
+    if(method==='reportQuality'){
+      const [data]=args,{job_id:id,run_id:owner,key,mode,end}=data;
+      if(mode==='actual'){
+        const {mirrorJob}=await this.coordinator.cardAccess(id,owner,key);
+        if(!scheduledRelease(mirrorJob))return {status:'skipped'};
+      }else if(mode==='forecast'){
+        const job=await this.forecasts.access(id,owner);
+        if(job.dry||job.result?.key!==key||job.result?.end!==end)return {status:'skipped'};
+      }else throw Error('Invalid report diagnostic mode');
+      return this.coordinator.serial(async()=>reportAlert(this.storage,id,
+        await this.weeklyReportGroups(),data,(destination,message)=>sendText(this.env,destination,message)));
     }
     if(method==='reportDiagnostic')return await this.storage.get('report-diagnostic:'+args[0])||null;
     if(method==='agyAuth')return this.coordinator.serial(()=>this.agyAuth[args[0]](...args.slice(1)));
@@ -308,6 +330,13 @@ export class CoordinatorObject extends DurableObject {
   async sendAnalysisCard(id,owner,key,bytes=null,name='Rosstat_summary.png') {
     const selection=await this.coordinator.cardAccess(id,owner,key);
     const documentPng=engineEnabled(this.env,selection);
+    if(selection.kind==='inflation'){
+      return this.coordinator.serial(async()=>{
+        const result=await this.deliverWeeklyFile(id,key,'png',bytes?{bytes,name}:null);
+        if(result.status==='skipped')return {status:'completed'};
+        return result.status==='needs_file'?{status:'needs_image'}:result;
+      });
+    }
     if(typeof name!=='string'||name.length>180||/[\/\\\x00-\x1f]/.test(name)||!name.endsWith('.png'))throw Error('Invalid PNG name');
     const cacheKey='summary-card:'+(documentPng?'engine-png-v1:':selection.mode==='release'?'neutral-v1:':'range-v2:')+key,deliveryKey='summary-card-delivery:'+id+(documentPng?':'+key:'');
     return this.coordinator.serial(async()=>{
@@ -498,6 +527,7 @@ export default {
         if(path==='/runner/agy-auth'&&validId(data.session_id)&&validId(data.run_id))return reply(await object.invoke('agyAuth',['runner',data.session_id,data.run_id,data.op,data]));
         if (!validId(data.job_id) || !validId(data.run_id)) return new Response('Invalid request',{status:400});
         if(['/runner/email-status','/runner/email-reserve','/runner/email-result'].includes(path))return reply(await object.invoke('reportEmail',[path.slice('/runner/email-'.length),data]));
+        if(path==='/runner/report-quality')return reply(await object.invoke('reportQuality',[data]));
         if(path==='/runner/forecast-claim')return reply(await object.invoke('forecastClaim',[data.job_id,data.run_id]));
         if(path==='/runner/forecast-finish')return reply(await object.invoke('forecastFinish',[data.job_id,data.run_id,data.result]));
         if(path==='/runner/forecast-failure')return reply(await object.invoke('forecastFailure',[data.job_id,data.run_id,data.error]));

@@ -76,12 +76,18 @@ export class ForecastJobs{
       result={status:'completed'};
     }else{
       if(this.effects.now()>=job.cutoff){job.status='late';await this.store.put('forecast-job:'+id,job);return {status:'late'};}
-      const files=new ReportFiles(this.store,payload=>this.effects.sendFile(payload,job,kind));
-      result=await files.deliver(id,job.result.key,kind,file);
-      if(result.status==='completed')job.files={...job.files,[kind]:{status:'sent'}};
+      if(this.effects.deliverFile){
+        result=await this.effects.deliverFile(job,kind,file);
+      }else{
+        const files=new ReportFiles(this.store,payload=>this.effects.sendFile(payload,job,kind));
+        result=await files.deliver(id,job.result.key,kind,file);
+      }
+      if(result.status==='completed'||result.status==='skipped'){
+        job.files={...job.files,[kind]:{status:result.status==='completed'?'sent':'skipped'}};
+      }
     }
     const required=job.result.format===2?['short','full','png']:['short','full'];
-    if(required.every(k=>job.files?.[k]?.status==='sent'))job.status=job.summary==='uncertain'?'needs_review':'completed';
+    if(required.every(k=>['sent','skipped'].includes(job.files?.[k]?.status)))job.status=job.summary==='uncertain'?'needs_review':'completed';
     await this.store.put('forecast-job:'+id,job);return result;
   }
   async summary(){const records=await this.store.list({prefix:'forecast-job:'});return [...records.values()].map(j=>({id:j.id,day:j.day,status:j.status,dry:j.dry,result:j.result||null,summary:j.summary||null,analysis:j.analysis?{status:j.analysis.status,key:j.analysis.key,cached:j.analysis.cached,usage:j.analysis.usage}:null,files:j.files||{}}));}

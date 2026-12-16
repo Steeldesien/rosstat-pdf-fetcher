@@ -71,9 +71,9 @@ export class ScheduledDelivery {
     return status;
   }
 
-  async send(id,eligible,part,deliver,notify){
+  async send(id,eligible,part,deliver,notify,allowed=()=>true){
     if(!eligible)return;
-    const destinations=(await this.destinations()).filter(d=>d.mode!=='actual_png'||(!id.startsWith('forecast-')&&part==='png'));
+    const destinations=(await this.destinations()).filter(d=>allowed(d)&&(d.mode!=='actual_png'||(!id.startsWith('forecast-')&&part==='png')));
     const results=await Promise.allSettled(destinations.map(destination=>this.sendTo(id,part,destination,deliver,notify)));
     if(results.some(result=>result.status==='rejected'))throw Error('Could not record one or more scheduled deliveries');
   }

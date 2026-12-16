@@ -164,10 +164,23 @@ def check_job(job, fetch, deliver, analyze=None, progress=None):
 
 class Rosstat:
     def __init__(self):
+        self.connect()
+
+    def connect(self):
         self.client = requests.Session()
         self.client.headers['User-Agent'] = 'RosstatPublicPDFDownloader/1.0'
 
     def fetch(self, url):
+        try:
+            return self.fetch_once(url)
+        except requests.exceptions.SSLError:
+            raise
+        except (requests.exceptions.Timeout,requests.exceptions.ConnectionError,requests.exceptions.ChunkedEncodingError):
+            self.client.close()
+            self.connect()
+            raise
+
+    def fetch_once(self, url):
         # Validate each redirect before sending it. Never disable TLS validation.
         for _ in range(8):
             validate_source(url)
@@ -202,7 +215,22 @@ class Broker:
 
     def call(self, path, **kwargs):
         timeout=240 if path in ('analyze','forecast-finish') else 120
-        response = self.client.post(self.base + '/runner/' + path, timeout=(15,timeout), allow_redirects=False, **kwargs)
+        retryable=path in ('engine-status','email-status','archive') and not (kwargs.get('json') or {}).get('documents')
+        try:
+            response = self.client.post(self.base + '/runner/' + path, timeout=(15,timeout), allow_redirects=False, **kwargs)
+            if retryable and response.status_code in (502,503,504):
+                response.close()
+                raise requests.exceptions.ConnectionError('Temporary broker response')
+        except requests.exceptions.SSLError:
+            raise
+        except (requests.exceptions.Timeout,requests.exceptions.ConnectionError):
+            if not retryable:raise
+            headers=self.client.headers.copy()
+            self.client.close()
+            self.client=requests.Session()
+            self.client.headers.update(headers)
+            print('Temporary broker read failure; reconnected once',flush=True)
+            response=self.client.post(self.base + '/runner/' + path,timeout=(15,timeout),allow_redirects=False,**kwargs)
         if not response.ok:
             raise RuntimeError('Private delivery broker rejected the request')
         return response.json()
