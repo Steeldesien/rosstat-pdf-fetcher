@@ -4,7 +4,7 @@ function isTestingBots(destination) {
   return destination?.title?.trim().toLowerCase().replace(/\s+/g,'') === 'testingbots';
 }
 
-export function reportDestinations(kind, primary, groups) {
+export function reportDestinations(kind, primary, groups, {forecast=false}={}) {
   function unique(destinations, matches) {
     const distinct = new Map();
     for (const destination of destinations) {
@@ -17,6 +17,7 @@ export function reportDestinations(kind, primary, groups) {
   const testing = unique([...groups,primary],isTestingBots);
   if (kind === 'short' || kind === 'full') return testing;
   if (kind !== 'png' && kind !== 'summary') return [];
+  if (forecast) return testing;
   const treasury = unique(groups,d => d.mode==='full' && d.title?.trim().toLowerCase()==='казначейство убрир');
   return [...treasury,...testing];
 }

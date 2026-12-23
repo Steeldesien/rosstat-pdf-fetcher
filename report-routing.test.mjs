@@ -12,6 +12,10 @@ test('Treasury receives PNG and TestingBots receives all weekly attachments', ()
   assert.deepEqual(reportDestinations('full',testing,groups),[testing]);
   assert.deepEqual(reportDestinations('png',testing,groups),[treasury,testing]);
   assert.deepEqual(reportDestinations('summary',testing,groups),[treasury,testing]);
+  for (const kind of ['short','full','png','summary']) {
+    assert.deepEqual(reportDestinations(kind,testing,groups,{forecast:true}),[testing]);
+    assert.deepEqual(reportDestinations(kind,treasury,groups,{forecast:true}),[]);
+  }
   assert.deepEqual(reportDestinations('pdf',testing,groups),[]);
   assert.deepEqual(reportDestinations('png',null,groups),[treasury]);
   assert.deepEqual(reportDestinations('full',testing,[{...testing,chatId:'-5'}]),[]);
