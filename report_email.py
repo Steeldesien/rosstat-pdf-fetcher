@@ -1,4 +1,4 @@
-"""Send the weekly PNG summary card through a privately configured SMTP account."""
+"""Send the full weekly HTML report through a privately configured SMTP account."""
 import json
 import os
 import smtplib
@@ -84,13 +84,13 @@ def message(sender, recipients, mode, data, files):
     mail['Date'] = formatdate(localtime=False)
     mail['Message-ID'] = make_msgid(domain=sender.rsplit('@', 1)[-1])
     mail['Subject'] = subject
-    mail.set_content('Коллеги, добрый день!\n\n' + body + '\n\nВо вложении одностраничная PNG-карточка.\n\nАвтоматическая рассылка по недельной инфляции.')
-    path = files['png']
+    mail.set_content('Коллеги, добрый день!\n\n' + body + '\n\nВо вложении полный отчёт в HTML. Скачайте его и откройте в браузере.\n\nАвтоматическая рассылка по недельной инфляции.')
+    path = files['full_email'] if 'full_email' in files else files['full']
     content = path.read_bytes()
-    if (path.suffix.lower() != '.png' or len(content) < 33
-            or not content.startswith(b'\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR')):
-        raise ValueError('Invalid PNG attachment')
-    mail.add_attachment(content, maintype='image', subtype='png', filename=path.name)
+    header = content[:128].removeprefix(b'\xef\xbb\xbf').lstrip().lower()
+    if path.suffix.lower() != '.html' or not header.startswith((b'<!doctype html',b'<html')):
+        raise ValueError('Invalid full HTML attachment')
+    mail.add_attachment(content, maintype='text', subtype='html', filename=path.name)
     return mail
 
 
@@ -108,8 +108,8 @@ def send_report(broker, identity, mode, data, files, *, eligible):
         if claim['status'] != 'ready':
             return
         artifacts = files()
-        if 'png' not in artifacts:
-            print('Report email skipped: PNG unavailable',flush=True)
+        if not {'full_email','full'}.intersection(artifacts):
+            print('Report email skipped: full HTML unavailable',flush=True)
             return
         mail = message(config['sender'], recipients, mode, data, artifacts)
         with authenticated_gmail(config) as smtp:
