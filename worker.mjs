@@ -13,6 +13,7 @@ import {publishSource,publishNarrative} from './report-delivery.mjs';
 import {reportAlert} from './report-alert.mjs';
 import {deliverWeeklyReport,reportDestinations} from './report-routing.mjs';
 import {ScheduledDelivery,scheduledRelease} from './scheduled-delivery.mjs';
+import {ActualModelNote} from './actual-model-note.mjs';
 import {generateAnalysis,validatePlan,renderAnalysis,compactAnalysis,probeGemini} from './gemini.mjs';
 
 const analysisAvailable=env=>env.ANALYSIS_ENABLED==='true'&&(env.ANALYSIS_PROVIDER==='workers-ai'?!!env.AI:!!env.GEMINI_API_KEY);
@@ -60,6 +61,7 @@ export class CoordinatorObject extends DurableObject {
     super(ctx,env);
     this.storage=ctx.storage;this.env=env;
     this.scheduledDelivery=new ScheduledDelivery(ctx.storage);
+    this.actualModelNote=new ActualModelNote(ctx.storage);
     this.agyAuth=new AgyAuth(ctx.storage);
     this.analyses=new AnalysisCache(ctx.storage,plan=>{
       if(engineEnabled(env,plan))return generateEngineAnalysis(env,plan);
@@ -144,6 +146,11 @@ export class CoordinatorObject extends DurableObject {
       (destination,payload)=>sendReportDocument(this.env,destination,payload));
   }
   async invoke(method,args=[]) {
+    if(method==='actualModelNoteStatus')return this.actualModelNote.status(args[0]);
+    if(method==='queueActualModelNote')return this.coordinator.serial(async()=>{
+      const destinations=reportDestinations('png',null,await this.weeklyReportGroups());
+      return this.actualModelNote.queue(args[0],destinations,args[1]);
+    });
     if(method==='configureScheduledModes')return this.coordinator.serial(()=>this.scheduledDelivery.configureModes(...args));
     if(method==='modelNoteStatus')return this.scheduledDelivery.modelNoteStatus();
     if(method==='summary'){
@@ -186,9 +193,22 @@ export class CoordinatorObject extends DurableObject {
     }
     if(method==='reportFile'){
       const [id,owner,key,kind,file]=args;
-      await this.coordinator.cardAccess(id,owner,key);
+      const {mirrorJob}=await this.coordinator.cardAccess(id,owner,key);
       return this.coordinator.serial(async()=>{
-        try{return await this.deliverWeeklyFile(id,key,kind,file);}
+        try{
+          const result=await this.deliverWeeklyFile(id,key,kind,file);
+          if(kind==='png'&&scheduledRelease(mirrorJob)){
+            try{
+              const groups=await this.weeklyReportGroups();
+              const [testing]=reportDestinations('full',null,groups);
+              for (const destination of reportDestinations('png',null,groups)){
+                const kinds=destination.chatId===testing?.chatId?['short','full','png']:['png'];
+                await this.actualModelNote.send(mirrorJob,key,destination,kinds,(target,payload)=>sendReportDocument(this.env,target,payload));
+              }
+            }catch{console.log('Could not confirm one-time actual report note');}
+          }
+          return result;
+        }
         catch(error){
           await this.storage.put('report-diagnostic:'+id,{kind,error:error.message,at:Date.now(),metadata:file?{nameLength:file.name?.length,byteLength:file.bytes?.length,isUint8:file.bytes instanceof Uint8Array,prefix:new TextDecoder().decode(file.bytes?.slice(0,100))}:null});
           throw error;
@@ -263,10 +283,12 @@ export class CoordinatorObject extends DurableObject {
 
   async reportEmail(operation,data){
     const {job_id:id,run_id:owner,key,mode,status}=data;
+    let actualJob;
     if(!/^[a-f0-9]{64}$/.test(key))throw Error('Invalid report identity');
     if(mode==='actual'){
       const selection=await this.coordinator.cardAccess(id,owner,key);
       if(!scheduledRelease(selection.mirrorJob))return {status:'skipped'};
+      actualJob=selection.mirrorJob;
     }else if(mode==='forecast'){
       const job=await this.forecasts.access(id,owner);
       if(job.dry||job.result?.key!==key||(Date.now()>=job.cutoff&&operation!=='result'))return {status:'skipped'};
@@ -276,12 +298,18 @@ export class CoordinatorObject extends DurableObject {
     if(operation==='result'){
       if(receipt?.status!=='sending'||receipt.owner!==owner||!['accepted','partial','rejected','uncertain'].includes(status))throw Error('Invalid email receipt');
       await this.storage.put(receiptKey,{status,at:Date.now()});
+      if(receipt.withNote)await this.actualModelNote.recordEmail(actualJob,status);
       return {status};
     }
     if(receipt)return {status:receipt.status};
-    if(operation==='status')return {status:'ready'};
+    if(operation==='status'){
+      const note=actualJob&&await this.actualModelNote.forEmail(actualJob);
+      return {status:'ready',...(note?{model_note:note}:{})};
+    }
     if(operation!=='reserve')throw Error('Invalid email operation');
-    await this.storage.put(receiptKey,{status:'sending',owner,at:Date.now()});
+    const withNote=!!(actualJob&&data.with_model_note&&await this.actualModelNote.forEmail(actualJob));
+    if(data.with_model_note&&!withNote)return {status:'skipped'};
+    await this.storage.put(receiptKey,{status:'sending',owner,at:Date.now(),withNote});
     return {status:'reserved'};
   }
 
@@ -473,6 +501,17 @@ export default {
         if(path==='/admin/gemini-probe'&&request.method==='POST')return reply(await probeGemini(env));
         if(path==='/admin/forecast-summary'&&request.method==='GET')return reply(await object.invoke('forecastSummary'));
         if(path==='/admin/model-note'&&request.method==='GET')return reply(await object.invoke('modelNoteStatus'));
+        if(path==='/admin/actual-model-note'){
+          const day=new URL(request.url).searchParams.get('day');
+          if(!/^\d{4}-\d{2}-\d{2}$/.test(day))return new Response('Invalid release day',{status:400});
+          if(request.method==='GET')return reply(await object.invoke('actualModelNoteStatus',[day]));
+          if(request.method==='POST'){
+            if(Number(request.headers.get('Content-Length')||0)>135000)return new Response('Too large',{status:413});
+            const form=await request.formData(),file=form.get('document');
+            if(!(file instanceof File)||file.size>120000)return new Response('Invalid PDF',{status:400});
+            return reply(await object.invoke('queueActualModelNote',[day,{name:file.name,bytes:new Uint8Array(await file.arrayBuffer())}]));
+          }
+        }
         if(path==='/admin/scheduled-modes'&&request.method==='POST'){
           const form=await request.formData(),file=form.get('document');
           if(!(file instanceof File)||file.size>100000)return new Response('Invalid PDF',{status:400});

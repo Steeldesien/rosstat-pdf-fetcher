@@ -1,5 +1,9 @@
 export const usesMultipart=path=>['/runner/deliver','/runner/card-upload','/runner/report-upload','/runner/forecast-upload'].includes(path);
 export const receiptResult=receipt=>({status:receipt.status==='sent'?'completed':'delivery_uncertain'});
+export function reportReceiptKey(job,key,kind,destination) {
+  const target=destination?`:${destination.chatId}:${destination.threadId||0}`:'';
+  return `report-file-delivery:${job}:${kind}:${key}${target}`;
+}
 export function validateHtmlFile(file){
   if(typeof file?.name!=='string'||file.name.length>180||/[\/\\\x00-\x1f]/.test(file.name)||!file.name.endsWith('.html')||!(file.bytes instanceof Uint8Array)||file.bytes.length>8*1024*1024||!/^\s*<!doctype html>|^\s*<html/i.test(new TextDecoder().decode(file.bytes.slice(0,150))))throw Error('Invalid HTML report');
 }
@@ -14,8 +18,7 @@ export class ReportFiles{
   constructor(store,send){this.store=store;this.send=send;}
   async deliver(job,key,kind,file=null,destination=null){
     if(!/^[a-f0-9]{64}$/.test(key)||!['short','full','png'].includes(kind))throw Error('Invalid report file identity');
-    const target=destination?`:${destination.chatId}:${destination.threadId||0}`:'';
-    const receiptKey=`report-file-delivery:${job}:${kind}:${key}${target}`,cacheKey=`report-file:${key}:${kind}`;
+    const receiptKey=reportReceiptKey(job,key,kind,destination),cacheKey=`report-file:${key}:${kind}`;
     const previous=await this.store.get(receiptKey);
     if(previous)return receiptResult(previous);
     const cached=await this.store.get(cacheKey);

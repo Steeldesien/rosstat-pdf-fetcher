@@ -1,0 +1,34 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {ActualModelNote} from './actual-model-note.mjs';
+import {reportReceiptKey} from './report-files.mjs';
+
+test('one-time PDF follows the three confirmed attachments of the selected scheduled release', async () => {
+  const saved = new Map(), sent = [];
+  const notes = new ActualModelNote({get:k=>saved.get(k),put:(k,v)=>saved.set(k,v)});
+  const testing = {chatId:'-1',threadId:42};
+  const treasury = {chatId:'-2'};
+  const all = ['short','full','png'];
+  const doc = {name:'monthly.pdf',bytes:new TextEncoder().encode('%PDF-1.7\n%%EOF\n')};
+  const day = '2026-12-30', key = 'b'.repeat(64);
+  const job = {id:'weekly',kind:'inflation',mode:'scheduled',targetId:'inflation:'+day};
+  await notes.queue(day,[treasury,testing],doc);
+  const send = async (target,file)=>sent.push([target.chatId,file.name]);
+  await notes.send(job,key,testing,all,send);
+  assert.deepEqual(sent,[]);
+  for (const kind of all) saved.set(reportReceiptKey(job.id,key,kind,testing),{status:'sent'});
+  await notes.send({...job,mode:'latest'},key,testing,all,send);
+  await notes.send({...job,targetId:'inflation:2027-01-06'},key,testing,all,send);
+  await notes.send(job,key,{...testing,chatId:'-9'},all,send);
+  assert.deepEqual(sent,[]);
+  saved.set(reportReceiptKey(job.id,key,'png',treasury),{status:'sent'});
+  assert.equal((await notes.forEmail(job)).name,'monthly.pdf');
+  assert.equal(await notes.forEmail({...job,mode:'latest'}),null);
+  await notes.recordEmail(job,'accepted');
+  assert.equal(await notes.forEmail(job),null);
+  await notes.send(job,key,testing,all,send);
+  await notes.send(job,key,treasury,['png'],send);
+  await notes.send(job,key,testing,all,send);
+  assert.deepEqual(sent,[['-1','monthly.pdf'],['-2','monthly.pdf']]);
+  assert.equal((await notes.status(day)).status,'sent');
+});

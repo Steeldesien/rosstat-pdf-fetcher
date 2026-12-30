@@ -1,4 +1,5 @@
 """Send the full weekly HTML report through a privately configured SMTP account."""
+import base64
 import json
 import os
 import smtplib
@@ -61,7 +62,7 @@ def period(start, end):
     return f'{first:%d.%m.%Y} — {last:%d.%m.%Y}'
 
 
-def message(sender, recipients, mode, data, files):
+def message(sender, recipients, mode, data, files, *, model_note=None):
     if not recipients:
         raise ValueError('No report email recipients configured')
     span = period(data['start'], data['end'])
@@ -84,13 +85,22 @@ def message(sender, recipients, mode, data, files):
     mail['Date'] = formatdate(localtime=False)
     mail['Message-ID'] = make_msgid(domain=sender.rsplit('@', 1)[-1])
     mail['Subject'] = subject
-    mail.set_content('Коллеги, добрый день!\n\n' + body + '\n\nВо вложении полный отчёт в HTML. Скачайте его и откройте в браузере.\n\nАвтоматическая рассылка по недельной инфляции.')
+    attachments = 'Во вложении полный отчёт в HTML. Скачайте его и откройте в браузере.'
+    if model_note:
+        attachments += ' Также прилагаем описание расчёта месячной инфляции в PDF.'
+    mail.set_content('Коллеги, добрый день!\n\n' + body + '\n\n' + attachments + '\n\nАвтоматическая рассылка по недельной инфляции.')
     path = files['full_email'] if 'full_email' in files else files['full']
     content = path.read_bytes()
     header = content[:128].removeprefix(b'\xef\xbb\xbf').lstrip().lower()
     if path.suffix.lower() != '.html' or not header.startswith((b'<!doctype html',b'<html')):
         raise ValueError('Invalid full HTML attachment')
     mail.add_attachment(content, maintype='text', subtype='html', filename=path.name)
+    if model_note:
+        name = model_note['name']
+        pdf = base64.b64decode(model_note['content'],validate=True)
+        if not name.endswith('.pdf') or not pdf.startswith(b'%PDF-') or len(pdf)>120000:
+            raise ValueError('Invalid one-time PDF attachment')
+        mail.add_attachment(pdf,maintype='application',subtype='pdf',filename=name)
     return mail
 
 
@@ -111,9 +121,11 @@ def send_report(broker, identity, mode, data, files, *, eligible):
         if not {'full_email','full'}.intersection(artifacts):
             print('Report email skipped: full HTML unavailable',flush=True)
             return
-        mail = message(config['sender'], recipients, mode, data, artifacts)
+        note = claim.get('model_note') if mode=='actual' else None
+        mail = message(config['sender'], recipients, mode, data, artifacts, model_note=note)
         with authenticated_gmail(config) as smtp:
-            if broker.call('email-reserve', json=ticket)['status'] != 'reserved':
+            reservation = {**ticket,'with_model_note':True} if note else ticket
+            if broker.call('email-reserve', json=reservation)['status'] != 'reserved':
                 return
             try:
                 refused = smtp.send_message(mail, from_addr=config['sender'], to_addrs=recipients)

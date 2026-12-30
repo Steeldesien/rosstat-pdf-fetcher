@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 import json
+import base64
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -15,6 +16,17 @@ FULL = b'<!doctype html><html><body>full</body></html>'
 
 
 class ReportEmailTests(unittest.TestCase):
+    def test_one_time_note_is_the_second_attachment(self):
+        pdf=b'%PDF-1.7\n%%EOF\n'
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'full.html'
+            path.write_bytes(FULL)
+            mail=message('sender@example.com',['one@example.com'],'actual',
+                         {'start':'2026-12-22','end':'2026-12-28'},{'full_email':path},
+                         model_note={'name':'monthly.pdf','content':base64.b64encode(pdf).decode('ascii')})
+        self.assertEqual([(part.get_filename(),part.get_payload(decode=True)) for part in mail.iter_attachments()],
+                         [('full.html',FULL),('monthly.pdf',pdf)])
+
     def test_forecast_subject_body_and_exact_attachments(self):
         with tempfile.TemporaryDirectory() as folder:
             files = {}
