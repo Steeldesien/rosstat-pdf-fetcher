@@ -89,12 +89,14 @@ export class CoordinatorObject extends DurableObject {
       now:()=>Date.now(),
       analyze:data=>this.forecastAnalyses.get(forecastAnalysisPlan(data)),
       dispatch:id=>github(env,'actions/workflows/forecast.yml/dispatches',{method:'POST',body:JSON.stringify({ref:'main',inputs:{forecast_id:id}})}),
-      sendSummary:async text=>{
-        const [destination]=reportDestinations('summary',null,await this.weeklyReportGroups(),{forecast:true});
+      sendSummary:async(text,job)=>{
+        const [destination]=reportDestinations('full',null,await this.weeklyReportGroups());
         if(!destination)throw Error('Missing TestingBots forecast destination');
-        return sendText(env,destination,text);
+        const result=await sendText(env,destination,text);
+        await this.mirror(job.id,!job.dry,'summary',destination,target=>sendText(env,target,text));
+        return result;
       },
-      deliverFile:(job,kind,file)=>this.deliverWeeklyFile(job.id,job.result.key,kind,file,{forecast:true}),
+      deliverFile:(job,kind,file)=>this.deliverWeeklyFile(job.id,job.result.key,kind,file),
     });
     const forecastStore={get:key=>ctx.storage.get('forecast-analysis-v1:'+key),put:(key,value)=>ctx.storage.put('forecast-analysis-v1:'+key,value)};
     this.forecastAnalyses=new AnalysisCache(forecastStore,plan=>generateForecastAnalysis(env,plan));
@@ -135,8 +137,8 @@ export class CoordinatorObject extends DurableObject {
       return destination;
     }));
   }
-  async deliverWeeklyFile(id,key,kind,file,options){
-    const destinations=reportDestinations(kind,null,await this.weeklyReportGroups(),options);
+  async deliverWeeklyFile(id,key,kind,file){
+    const destinations=reportDestinations(kind,null,await this.weeklyReportGroups());
     if(!destinations.length)console.log('No verified weekly report destination for',kind);
     return deliverWeeklyReport(this.storage,id,key,kind,file,destinations,
       (destination,payload)=>sendReportDocument(this.env,destination,payload));
